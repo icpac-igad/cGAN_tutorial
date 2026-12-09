@@ -195,4 +195,97 @@ Either one would have given forecasts for every gap in §7. During the current O
    - **Back to Oxford only:** `sudo systemctl disable --now sewaa-daily.timer`.
    - **Copies made before 2026-11-23** are in `gs://sewaa-cgan-input-0p1-open-data`, kept and no longer updated.
 
+## 10. Which mirror: GCS first, AWS only as an early attempt (2026-11-23, revised 2026-12-01)
+
+> **Revised 2026-12-01: GCS is now the source, and AWS only an early attempt.** The AWS-first set-up below (2026-11-23) never once made a file earlier than GCS would have. The early stores read from AWS 10 times from 23 Nov to 1 Dec: 6 failed their read-back and the other 4 succeeded only after GCS had the step anyway. Just when a run comes out, AWS answers **`SlowDown: Please reduce your request rate`** to nearly every read. The early store's `s3://` references have no fallback, and the readiness check kept choosing AWS even after GCS had everything. So 20261130 12z failed five firings in a row (22:15–02:15) and was made at 03:17, and 20261201 00z 6h failed at 10:15 and 11:15. Now:
+> - **The readiness check asks GCS first.** When GCS has the step, the whole run reads GCS (`gs://` references, `ECMWF_SOURCE=gcs`) and never touches AWS.
+> - **AWS is used only while GCS does not have the step yet.** If that early attempt fails, it is logged as `early attempt from AWS failed (throttled?); next firing, from GCS once it has the step`, not as a failure.
+> - **Every GCS read bypasses GCS's edge cache** (`?nocache=<process start>`; the readiness check, step1, `cgan_dag`). GCS serves these public objects with `Cache-Control: public, max-age=3600`. On 20261201, ECMWF **republished all 00z `oper` (control) files at 11:17–11:19**. For up to an hour after, the cache handed out the old 09:34 `.index` next to the new `.grib2` (`q10 m0 s0: Failed to read GRIB message`). With the bypass, the same run passed 8/8 at 11:37 and was uploaded at 11:39.
+>
+> **In practice, files are made by the first firing after GCS has the step:** 00z 6h at 11:15, 00z 24h at 12:15 or 13:15, 06z at 16:15, 12z at 23:15, 18z at 04:15. That is the GCS column of the timing table below.
+
+
+**Why.** On 20261123 the 00z 6h file was made at 11:15, not 10:15. ECMWF had published +54 h on AWS (`s3://ecmwf-forecasts`) by 09:44, but the copy on GCS (`gs://ecmwf-open-data`) was only complete at 10:35. At that point the pipeline checked and read the `.index` files only on GCS. Measured with [`runs/ifs_mirror_lag.sh`](runs/ifs_mirror_lag.sh), GCS is behind AWS on **every** run, not only that day. The table gives the time each mirror had all eight files (`.index` and `.grib2` of enfo/oper, pl/sfc) of the last step needed, for 20261119–20261123:
+
+| Run (last step) | AWS complete | GCS complete | GCS behind by |
+|---|---|---|---|
+| 00z 6h (+54 h) | 09:43–09:45 | 10:25–10:36 | 41–51 min |
+| 00z 24h (+174 h) | 09:53–09:54 | 11:51–12:04 | 118–131 min |
+| 06z 6h (+54 h) | 15:07–15:09 | 15:40–15:50 | 33–41 min |
+| 12z 6h (+54 h) | 21:44–21:45 | 22:22–22:36 | 38–51 min |
+| 18z 6h (+54 h) | 03:08–03:09 | 03:46–04:01 | 38–51 min |
+
+AWS times vary by only a minute or two from day to day, and GCS follows 35–50 min later (about 2 h for +174 h).
+
+**The switch, `ECMWF_SOURCE`** (in `daily_sewaa.sh`, exported to every step; set it in `/srv/state/ifs0p1/sewaa-daily.env` to override):
+
+| Value | Readiness check | `.index` and data reads |
+|---|---|---|
+| `auto` (default) | ready if all eight files are on GCS, **or else** on AWS (early attempt) | GCS only when GCS has the step; otherwise AWS first, GCS on any AWS failure |
+| `gcs` | GCS only (the behaviour before 2026-11-23) | GCS only |
+| `aws` | AWS only | AWS only |
+
+AWS throttling is the reason `auto` keeps GCS behind it. When AWS refuses or is slow, every request falls through to GCS: the readiness check, the `.index` reads (`step1_build_virtual.get_ecmwf`, `cgan_dag._http`) and the byte-range reads. Each firing starts again from AWS, so a throttled hour does not stick. If AWS throttles and GCS does not have the step yet, the run is not made in that firing; the next firing (one hour later) tries again. That is no later than GCS-only would have been. The log says which mirror the readiness check used (`+54 h published on ecmwf-forecasts.s3...` or `...storage.googleapis.com...`). Tested on 2026-11-23:
+- for 20261123 00z +174 h, which AWS had and GCS did not, `auto` and `aws` found it and read it, and `gcs` did not;
+- with AWS made unreachable, `auto` fell back to GCS in 8 s.
+
+**How the hourly firing moves from 00z to 06z, 12z and 18z.** There is no switch-over and no threshold. Each firing works from the UTC clock:
+1. It lists every run time of the last 48 h, from (now − 48 h) to now, each rounded down to a multiple of 6 h. That makes 9 runs, oldest first. At 11:15 UTC on 2026-11-23, for example, they are 20261121 12z to 20261123 06z.
+2. For each run and product (6h at every run, and 24h at 00z):
+   - **Already in `cgan-cloud-run`:** skipped, which is one size lookup.
+   - **Last step needed (+54 h or +174 h) not on a mirror yet:** "not published yet; next firing", which is eight HEAD requests.
+   - **Otherwise:** made and uploaded.
+
+So a run is made by the first firing after its last step is published, and stays on the list for 48 h in case a firing fails. With the timer at :15 and `auto`, the files are made as follows:
+
+| Run | AWS complete (= run + …) | Made by the firing at (`auto`) | With GCS only |
+|---|---|---|---|
+| 00z 6h | 09:44 (+9 h 44) | 10:15 | 11:15 |
+| 00z 24h | 09:54 (+9 h 54) | 10:15 | 12:15 or 13:15 |
+| 06z 6h | 15:08 (+9 h 08) | 15:15 | 16:15 |
+| 12z 6h | 21:45 (+9 h 45) | 22:15 | 23:15 |
+| 18z 6h | 03:08 (+9 h 08) | 03:15 | 04:15 |
+
+**A minimum age before a run is tried (proposed, not set).** A rule such as "only try runs at least N hours old" would only save the eight HEAD requests that each young run costs per firing, and it would delay every file by however much N is past the publication time:
+- **N = 12 h** would make each 6h file at run + 12 h 15. That is 00z at 12:15 instead of 10:15, and about 2–3 h later on every run.
+- **N = 9 h** is the earliest anything is ever complete (+9 h 08), so it would cost nothing in timing and only quieten the log.
+
+If wanted, add it as `MIN_AGE_H` (default 9) in the AUTO loop of `daily_sewaa.sh`.
+
+**AWS throttling, seen and handled (2026-11-27/28).**
+- **What failed.** On 20261127 at 11:15, the 00z 24h run failed. The readiness check had found +174 h on AWS, but the early virtual store pointed its references at `gs://ecmwf-open-data`, and GCS did not have those files yet. So step1's read-back through Icechunk failed (6/8 chunks). Oxford's file arrived at 12:00, so no slot stayed empty.
+- **The throttling.** On 2026-11-28, 24 of 76 quick `.index` GETs to AWS got **503 Service Unavailable**. While GCS does not have the object yet (404), the old fallback took GCS's 404 as final.
+- **What changed:**
+  - **The early store points at the mirror the readiness check used.** `daily_sewaa.sh` sets `REFS_ON=aws` or `gcs`, and `run_local.sh` passes it to `step1_build_virtual.py --refs-on`, so the references are `s3://ecmwf-forecasts/...` while only AWS has the step. The public store (§11) keeps `gs://`.
+  - **The readers give up only when every mirror says 404 in the same round** (`step1_build_virtual.get_ecmwf`, `cgan_dag._http`). A 503, 429 or timeout means back off and go round again, for 8 rounds and up to ~2 min.
+  - **step1's read-back through Icechunk retries** throttled reads (6 tries with backoff), as step4's `read_virtual` already did.
+
+  Tested on 20261128 00z (+54 h on AWS, not yet on GCS) while a backfill was loading AWS at the same time: the early store was built with `s3://` references and passed read-back 8/8. The `.index` reads took 112 s under that load.
+
+## 11. The public virtual store on source.coop, updated by every firing (2026-11-28)
+
+The virtual Icechunk store of the ECMWF IFS ENS 0.1° open data is public at:
+- `s3://e4drr-project/forecasts/ecmwf-ifs-0p1-icechunk-vd`
+- endpoint `https://data.source.coop`, read anonymously (`stores.open_virtual("sourcecoop:forecasts/ecmwf-ifs-0p1-icechunk-vd")`).
+
+It holds references only: every GRIB message of all 51 members, all steps and all fields, pointing at `gs://ecmwf-open-data`, about 13 MB per run. It is what the realization steps and outside users read. It had not been updated since 20261026 00z, because the hourly routine builds only throwaway early stores, truncated at +54 h or +174 h and deleted after upload.
+
+**Now, at the end of every firing,** `daily_sewaa.sh` calls [`vd_append_publish.sh`](vd_append_publish.sh) with the runs of the last 48 h (`VD_PUBLISH=1`, the default):
+1. **Already in the store** (its step1 commit is in the history): skipped.
+2. **Not yet published in full on GCS** (00z/12z to +360 h, 06z/18z to +144 h; GCS because the references point there): left for a later firing.
+3. **Otherwise:** `step1_build_virtual.py` appends the run, with no `--max-step`, to the full local store `/srv/state/ifs0p1/icechunk/ecmwf-ifs-0p1-icechunk-vd`, and checks 8 chunks by reading them back.
+4. **If any run was added,** `publish_local_to_source_coop.py` mirrors the store to source.coop. It uploads only objects not there yet, and the `repo` pointer last, so a reader never sees a pointer to missing objects. It uses the cached `source-coop login`, refreshed by `source-coop creds`.
+
+It runs inside the firing's lock, because the local store is not safe for concurrent commits. Each full run becomes public within about an hour of GCS completing it: 00z and 12z about 10–13 h after the run time, 06z and 18z about 9–10 h after.
+
+**The switch-over on 2026-11-28.** The local store (20261020 06z – 20261115 18z, 108 commits) and the old public one (20261020 06z – 20261026 00z, 19 commits) were separate histories. The local one is a superset, so it became the public one:
+- 20261116 00z onward were appended;
+- the store was mirrored (9,792 objects, 2.09 GB in 176 s), with the `repo` pointer last. The public store now holds 20261020 06z – 20261127 18z, read back anonymously;
+- the old public `repo` pointer is kept in `/srv/state/ifs0p1/work/sc-vd-backup/repo-20261128`. Re-uploading it restores the old view; the old objects were not deleted.
+
+**What to check:**
+- the log lines `################ virtual store (source.coop)`, `vd: appending …`, `read-back: 8/8`, `MIRROR COMPLETE`;
+- `!!!! vd: mirror to source.coop failed (source-coop login expired?)`. If you see it, run `source-coop login` once, interactively, as `ubuntu`. The next firing mirrors everything not yet uploaded.
+- `VD_PUBLISH=0` in `/srv/state/ifs0p1/sewaa-daily.env` switches the whole thing off.
+
 (The links work once `main` is pushed to icpac-igad/cGAN_tutorial.)

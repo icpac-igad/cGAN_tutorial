@@ -49,6 +49,7 @@ for _k in [k for k in os.environ if k.startswith("AWS_")]:
 GCS_HTTP = "https://storage.googleapis.com/ecmwf-open-data/"
 AWS_HTTP = "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/"
 HOME = os.environ.get("CGAN_DAG_HOME", "/tmp/frisky-cgan-ea")
+_NOCACHE = f"?nocache={int(time.time())}"
 
 _IDX: dict = {}
 _IDX_LOCK = threading.Lock()
@@ -61,15 +62,19 @@ _STATS = {"msgs": 0, "bytes_fetched": 0, "bytes_full": 0, "gets": 0, "topups": 0
 
 # ── HTTP ────────────────────────────────────────────────────────────────────
 def _http(url, a=None, b=None):
-    """GET (optionally a byte range). A data URL tries AWS, then GCS."""
+    """GET (optionally a byte range). An ECMWF URL (.index or .grib2) tries AWS, then GCS
+    (ECMWF_SOURCE=auto, the default; gcs / aws = that mirror only)."""
     import random
     import urllib.request
     hdr = {} if a is None else {"Range": f"bytes={a}-{b}"}
     urls = [url]
-    if url.startswith(GCS_HTTP) and url.endswith(".grib2"):
-        urls = [AWS_HTTP + url[len(GCS_HTTP):], url]
+    if url.startswith(GCS_HTTP):
+        alt = AWS_HTTP + url[len(GCS_HTTP):]
+        url = url + _NOCACHE     # skip GCS's 1 h edge cache (step1_build_virtual._NOCACHE)
+        urls = {"gcs": [url], "aws": [alt]}.get(os.environ.get("ECMWF_SOURCE", "auto"), [alt, url])
     delay = 0.5
     for attempt in range(8):
+        codes = []
         for u in urls:
             try:
                 out = urllib.request.urlopen(urllib.request.Request(u, headers=hdr),
@@ -78,8 +83,12 @@ def _http(url, a=None, b=None):
                     _STATS["src_aws" if u.startswith(AWS_HTTP) else "src_gcs"] += 1
                 return out
             except Exception as exc:                          # noqa: BLE001
-                if getattr(exc, "code", 503) in (400, 403, 404) and u == urls[-1]:
-                    raise
+                codes.append(getattr(exc, "code", 503))
+                err = exc
+        # missing on every mirror: really not there. A 503/429 (AWS throttling) while
+        # the other mirror has not got the object yet (404) is worth another round.
+        if all(c in (400, 403, 404) for c in codes):
+            raise err
         if attempt == 7:
             raise RuntimeError(f"GET {url} [{a}-{b}] failed on every source")
         time.sleep(delay + random.random() * delay)

@@ -47,6 +47,8 @@
 #   UPLOAD_SC=1           also upload to source.coop (SC_PREFIX, forecasts/ecmwf-ifs-0p1-sewaa),
 #                         with the cached `source-coop login`; off since 2026-11-13
 #   UPLOAD (1), UPLOAD_ONLY (0), FORCE (0), KEEP_STORE (0), NC_KEEP_DAYS (30), WAIT_H (10)
+#   VD_PUBLISH (1)        at the end, vd_append_publish.sh: runs published in full are
+#                         appended to the full virtual store, mirrored to source.coop
 # Credentials are read from files and never printed.
 set -uo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
@@ -57,6 +59,10 @@ SOURCE_COOP=${SOURCE_COOP:-$(command -v source-coop || echo "$HOME/.local/bin/so
 OUT=${OUTDIR:-$D/nc}
 ROOT=${IFS0P1_LOCAL_ROOT:-$HOME/icechunk-local}
 G=https://storage.googleapis.com/ecmwf-open-data
+S=https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com
+# Which mirror: auto (default) = AWS first, GCS when AWS throttles or fails (checked again
+# every firing); gcs / aws = that mirror only. AWS is ~40 min ahead (+174 h ~2 h).
+export ECMWF_SOURCE=${ECMWF_SOURCE:-auto}
 TAG=$($PY -c "import sys; sys.path.insert(0, '$D'); import config; print(config.BOX_TAG)")
 export PY OUTDIR=$OUT IFS0P1_LOCAL_ROOT=$ROOT BUILD_VD=1
 mkdir -p "$ROOT"
@@ -91,12 +97,28 @@ EOF
   fi
 }
 
-published() {   # <date> <HH> <step>: the four .index and .grib2 files of that step are on GCS
-  local d=$1 h=$2 st=$3 s x
+published() {   # <date> <HH> <step>: the four .index and .grib2 files of that step are on a mirror
+  # GCS first: when GCS has the step, the whole run reads GCS (refs gs://, ECMWF_SOURCE=gcs).
+  # AWS only while GCS does not have it yet, as an early attempt: AWS throttles hard just
+  # when a run comes out (SlowDown on every read, 2026-11-30/12-01), and the store's
+  # s3:// refs have no fallback. Sets REFS_ON and RUN_SRC.
+  local b
+  for b in $(case $ECMWF_SOURCE in gcs) echo $G ;; aws) echo $S ;; *) echo $G $S ;; esac); do
+    on_mirror "$b" "$@" && { echo "    +$3 h published on ${b#https://}"
+      if [ "$b" = "$S" ]; then REFS_ON=aws RUN_SRC=$ECMWF_SOURCE; else REFS_ON=gcs RUN_SRC=gcs; fi
+      return 0; }
+  done
+  return 1
+}
+
+on_mirror() {   # <base URL> <date> <HH> <step>
+  local G=$1 d=$2 h=$3 st=$4 s x q=
+  # GCS serves public objects with max-age=3600: a unique query skips its edge cache
+  [[ $G == *storage.googleapis.com* ]] && q="?nocache=$$"
   for s in enfo/${d}${h}0000-${st}h-enfo-ef-pl enfo/${d}${h}0000-${st}h-enfo-ef-sfc \
            oper/${d}${h}0000-${st}h-oper-fc-pl oper/${d}${h}0000-${st}h-oper-fc-sfc; do
     for x in index grib2; do
-      [ "$(curl -s -o /dev/null -w '%{http_code}' -I "$G/$d/${h}z/ifs/0p1/$s.$x")" = 200 ] || return 1
+      [ "$(curl -s -o /dev/null -w '%{http_code}' -I "$G/$d/${h}z/ifs/0p1/$s.$x$q")" = 200 ] || return 1
     done
   done
 }
@@ -173,11 +195,19 @@ for c in "${CYCLES[@]}"; do
       until published "$d" "$h" "$st"; do
         [ $AUTO = 1 ] && { echo "    $d ${h}z $prod: +${st} h not published yet; next firing"; continue 3; }
         [ $n -ge $(( ${WAIT_H:-10} * 12 )) ] && { echo "!!!! $d ${h}z +${st} h not published after ${WAIT_H:-10} h"; rc=1; continue 3; }
-        [ $n = 0 ] && echo "#### waiting for $d ${h}z +${st} h (.index and .grib2 on GCS)  $(date -u +%FT%TZ)"
+        [ $n = 0 ] && echo "#### waiting for $d ${h}z +${st} h (.index and .grib2 on AWS or GCS)  $(date -u +%FT%TZ)"
         n=$((n + 1)); sleep 300
       done
-      PRODUCTS=$prod MAX_STEP=$st bash "$D/run_local.sh" "$d$h" \
-        || { echo "!!!! $d ${h}z $prod run_local.sh FAILED"; rc=1; continue; }
+      if ! PRODUCTS=$prod MAX_STEP=$st REFS_ON=${REFS_ON:-gcs} ECMWF_SOURCE=${RUN_SRC:-$ECMWF_SOURCE} \
+           bash "$D/run_local.sh" "$d$h"; then
+        if [ "${REFS_ON:-gcs}" = aws ] && [ $AUTO = 1 ]; then
+          # the early attempt from AWS (GCS has not got the step yet): not a failure
+          echo "    $d ${h}z $prod: early attempt from AWS failed (throttled?); next firing, from GCS once it has the step"
+        else
+          echo "!!!! $d ${h}z $prod run_local.sh FAILED"; rc=1
+        fi
+        continue
+      fi
     fi
     if [ "${UPLOAD:-1}" = 1 ] && { [ -n "${GCS_BUCKET:-}" ] || [ "${UPLOAD_SC:-0}" = 1 ]; }; then
       t0=$(date +%s)
@@ -208,5 +238,10 @@ for c in "${CYCLES[@]}"; do
   fi
   df -h "$ROOT" | tail -1
 done
+# the public virtual store: append every run published in full, mirror to source.coop
+if [ "${VD_PUBLISH:-1}" = 1 ]; then
+  echo "################ virtual store (source.coop)  $(date -u +%FT%TZ)"
+  bash "$D/vd_append_publish.sh" "${CYCLES[@]}" || rc=1
+fi
 echo "################ done $(date -u +%FT%TZ) rc=$rc"
 exit $rc

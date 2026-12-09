@@ -51,6 +51,7 @@ the same refs (`--parity-pars` proves it against a date's stage-1 pars):
 """
 import argparse
 import json
+import os
 import random
 import sys
 import time as _time
@@ -71,6 +72,10 @@ from gribberish.zarr.codec import GribberishCodec  # noqa: E402
 S3_PREFIX = "s3://ecmwf-forecasts/"
 GCS_PREFIX = "gs://ecmwf-open-data/"
 GCS_HTTP = "https://storage.googleapis.com/ecmwf-open-data/"
+AWS_HTTP = "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/"
+# ECMWF_SOURCE (daily_sewaa.sh): auto (default) = AWS first, GCS when AWS fails or
+# throttles; gcs / aws = that mirror only. AWS has each step ~40 min (+174 h ~2 h)
+# before GCS (SEWAA_OPERATIONAL_ROUTINE.md §10). Same bytes on both.
 GCS_FIRST_DATE = "20230712"
 STREAM_PATH = {"0p4": "0p4-beta", "49r1": "ifs/0p25", "50r1": "ifs/0p25",
                "0p1": "ifs/0p1"}
@@ -92,6 +97,35 @@ def get(url, rng=None, tries=6):
     raise err
 
 
+# GCS serves the public objects with Cache-Control max-age=3600, so after ECMWF rewrites a
+# file (20261201 00z oper, republished 11:17) its edge cache can hand out the old .index
+# with the new .grib2 for up to an hour. A query unique to this process skips that cache.
+_NOCACHE = f"?nocache={int(_time.time())}"
+
+
+def get_ecmwf(key, rng=None):
+    """GET one ECMWF open-data object (key below the bucket) from the ECMWF_SOURCE mirrors."""
+    src = os.environ.get("ECMWF_SOURCE", "auto")
+    bases = {"gcs": [GCS_HTTP], "aws": [AWS_HTTP]}.get(src, [AWS_HTTP, GCS_HTTP])
+    # AWS throttles bursts (503 on ~1/3 of 76 quick .index GETs, 2026-11-28) while GCS may
+    # not have the object yet (404): give up only when EVERY mirror says 404 in one round;
+    # any 503/429/timeout -> back off and go round again (8 rounds, up to ~2 min).
+    err, delay = None, 1.0
+    for _ in range(8):
+        codes = []
+        for base in bases:
+            try:
+                return get(base + key + (_NOCACHE if base == GCS_HTTP else ""), rng, tries=1)
+            except Exception as e:                            # noqa: BLE001
+                err = e
+                codes.append(getattr(e, "code", None))
+        if all(c in (400, 403, 404) for c in codes):
+            raise err
+        _time.sleep(delay + random.random() * delay)
+        delay = min(delay * 2, 30)
+    raise err
+
+
 def grib_key(era, date, run, hour, stream, part=None):
     suffix = "oper-fc" if stream == "oper" else "enfo-ef"
     if part:
@@ -100,7 +134,7 @@ def grib_key(era, date, run, hour, stream, part=None):
             f"{date}{run}0000-{hour}h-{suffix}")
 
 
-def index_refs(era, date, run, control_stream, threads=8, max_step=None):
+def index_refs(era, date, run, control_stream, threads=8, max_step=None, refs_on="gcs"):
     """Every ref of one (date, run), straight from the .index files on GCS.
 
     max_step: only the steps up to it (a partial run, for an early start: the
@@ -116,12 +150,12 @@ def index_refs(era, date, run, control_stream, threads=8, max_step=None):
     def fetch(job):
         h, stream, part = job
         key = grib_key(era, date, run, h, stream, part)
-        return h, stream, key, get(GCS_HTTP + key + ".index").decode()
+        return h, stream, key, get_ecmwf(key + ".index").decode()
 
     rows = []
     with ThreadPoolExecutor(threads) as ex:
         for h, stream, key, text in ex.map(fetch, jobs):
-            url = GCS_PREFIX + key + ".grib2"
+            url = (S3_PREFIX if refs_on == "aws" else GCS_PREFIX) + key + ".grib2"
             for line in text.splitlines():
                 if not line.strip():
                     continue
@@ -297,8 +331,16 @@ def verify(storage, era_name, run, date, refs, n, seed):
         idx = (ti, int(r.number), si) + ((levels.index(r.level),) if is_pl else ())
         tag = f"{r['var']}{int(r.level) if is_pl else ''} m{int(r.number)} s{r.step_h}"
         try:
-            got = np.asarray(a[idx])
-            raw = get(GCS_HTTP + r.url[len(GCS_PREFIX):], (int(r.offset), int(r.length)))
+            # through the store: AWS throttles bursts (503), as in get_ecmwf -> retry
+            for k in range(6):
+                try:
+                    got = np.asarray(a[idx])
+                    break
+                except Exception:                             # noqa: BLE001
+                    if k == 5:
+                        raise
+                    _time.sleep(2 ** k + random.random())
+            raw = get_ecmwf(r.url.split("/", 3)[3], (int(r.offset), int(r.length)))
             want = np.asarray(gribberish.parse_grib_message(raw, 0).data(),
                               dtype="float32").reshape(got.shape)
             same = np.array_equal(got, want, equal_nan=True)
@@ -331,6 +373,10 @@ def main():
     ap.add_argument("--max-step", type=int, default=None,
                     help="only the steps up to this lead time, h (a partial run, written on "
                          "the full step axis; use a separate store for it)")
+    ap.add_argument("--refs-on", default="gcs", choices=["gcs", "aws"],
+                    help="mirror the refs point at: gs://ecmwf-open-data (default, the public "
+                         "store) or s3://ecmwf-forecasts (an early store made while only AWS "
+                         "has the step; GCS is 35-50 min behind)")
     args = ap.parse_args()
     if args.date < GCS_FIRST_DATE:
         raise SystemExit(f"{args.date} predates gs://ecmwf-open-data ({GCS_FIRST_DATE})"
@@ -341,12 +387,13 @@ def main():
 
     t0 = _time.time()
     refs, n_dupes, n_files = index_refs(era_name, args.date, args.run, control,
-                                        max_step=args.max_step)
+                                        max_step=args.max_step, refs_on=args.refs_on)
     t_idx = _time.time() - t0
     sfc, pl = B.split_levtypes(refs)
     print(f"{era_name}/{args.run}z {args.date}: {len(refs)} refs from "
           f"{n_files} .index "
-          f"files on GCS in {t_idx:.1f}s -- {len(sfc)} sfc + {len(pl)} pl vars, "
+          f"files, refs on {'s3://ecmwf-forecasts' if args.refs_on == 'aws' else 'gs://ecmwf-open-data'}"
+          f" in {t_idx:.1f}s -- {len(sfc)} sfc + {len(pl)} pl vars, "
           f"{refs.number.nunique()} members, control from {control}")
     if n_dupes:
         dup_vars = sorted(set(refs.loc[refs.levtype == "sol", "var"]))
